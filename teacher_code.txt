@@ -1,0 +1,807 @@
+/**
+ * 선사시대 게임 · 사전·사후 확인과 시대 끝 보고서 받기 + 선생님용 결과 화면 (버전90)
+ * 구글 스프레드시트 → 확장 프로그램 → Apps Script 에 이 코드를 통째로 붙여 넣고 '웹 앱'으로 배포하세요.
+ * - 사전·사후 확인은 '확인' 시트에, 시대 끝 보고서는 '보고서' 시트에 한 줄씩 쌓입니다.
+ *   학생 이름은 받지 않습니다(반·번호만). 문항 글은 '문항' 시트에 저절로 적힙니다.
+ * - '확인' 시트의 '서술 점수' 칸은 선생님이 고칠 수 있습니다. 총점과 결과 화면에 그대로 반영됩니다.
+ * - 결과 화면: 웹 앱 주소 끝에 ?key=비밀번호 를 붙여 열면 됩니다(아래 TEACHER_KEY).
+ * 버전55~70에서 쓰던 시트도 그대로 쓸 수 있습니다(확인 시트 맨 끝에 '서술 표시'·'서술 낱말(JSON)' 칸이 더해짐).
+ * (버전71) 서술형은 낱말 3개를 주고 문장으로 쓰게 합니다. 낱말마다 ○(바르게 씀)·△(썼지만 설명 없음)를 적습니다.
+ * (버전85) 사전 확인은 게임 처음 화면 '기본 학습'의 차시 첫머리에서 풉니다. 사후 줄 맨 끝 '사전 기록' 칸에
+ *   같은 시대·반·번호의 사전 줄이 시트에 있으면 '있음', 없으면 '사전 없음'을 적습니다.
+ *   결과 화면 학생별 표도 사전이 없으면 '사전 없음'으로 보이고, 오른 폭은 사전·사후를 둘 다 낸 학생만 셉니다.
+
+ * (버전89) 게임 저장도 받습니다. 시트 메뉴 '선사시대 게임'에서 학생 수만큼 '이어 하기 번호'(낱말 3개)를 만들면,
+ *   학생은 그 번호로 다른 기기에서도 이어서 합니다. 저장은 '이어 하기' 시트에 번호마다 한 줄씩 남습니다.
+ *   이어 하기 번호에는 이름·반·번호가 붙지 않습니다. 줄을 지우면 그 번호와 저장이 함께 지워집니다.
+ *   선생님마다 자기 시트에 이 코드를 넣고 배포하면, 자기 반 저장과 보고서만 자기 드라이브에 모입니다.
+ * (버전90) 연결 시험(선생님용 페이지에서 저장과 보고서가 되는지 확인), 연결 끊기 번호, 쪽지 하나만 다시 만들기,
+ *   결과 화면의 '학생 진행'이 더해졌습니다.
+ */
+const REPORT_SHEET = '보고서';
+const CHECK_SHEET = '확인';
+const ITEM_SHEET = '문항';
+// ▼ 선생님 화면을 여는 비밀번호입니다. 비워 두면 메뉴 '선사시대 게임 → 처음 설정'이 저절로 만들어 줍니다.
+//   직접 정하려면 따옴표 안에 영문·숫자 8자 이상을 적으세요.
+const TEACHER_KEY = '';
+// 게임 웹판 주소 (우리 반 링크와 학생 쪽지에 들어갑니다)
+const GAME_URL = 'https://ziwook0220.github.io/history/';
+const CODE_VERSION = 90;
+
+const REPORT_HEADER = ['받은 시각', '시대', '반', '번호', '1번 답', '2번 답', '3번 답', '게임 기록',
+  '가족 수', '게임 기간(년)', '턴 수', '만든 도구 수', '거처 옮긴 횟수', '역할 바꾼 횟수', '게임 버전', '기록(JSON)'];
+const MC = 6;  // 객관식 문항 수
+const CHECK_HEADER = ['받은 시각', '시대', '확인', '반', '번호', '총점', '객관식 맞은 수', '서술 점수(고칠 수 있음)',
+  '1번 고른 답', '2번 고른 답', '3번 고른 답', '4번 고른 답', '5번 고른 답', '6번 고른 답',
+  '1번 맞음', '2번 맞음', '3번 맞음', '4번 맞음', '5번 맞음', '6번 맞음',
+  '서술 답', '서술 낱말(○ 바르게 씀 · △ 설명 없음)', '게임 기록', '가족 수', '게임 기간(년)', '기록(JSON)', '게임 버전',
+  '서술 표시', '서술 낱말(JSON)', '사전 기록'];
+const C = { time: 0, era: 1, kind: 2, cls: 3, num: 4, total: 5, mc: 6, essay: 7, ans: 8, ok: 14, essayText: 20, hit: 21, statsText: 22, fam: 23, years: 24, stats: 25, ver: 26, flags: 27, marks: 28, pre: 29 };
+
+// ---------------------------------------------------------------- 받기 (게임 → 시트)
+function doPost(e) {
+  // (버전89) 게임 저장은 줄마다 따로 적으므로 기다리지 않습니다.
+  let head = null;
+  try { head = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad_request' }); }
+  if (head && ['hello', 'save_get', 'save_put', 'leave', 'test'].indexOf(head.type) >= 0) {
+    try {
+      if (head.type === 'hello') return json_({ ok: true, saves: true, version: CODE_VERSION, name: className_() });
+      if (head.type === 'leave') return json_(leave_(head));
+      if (head.type === 'test') return json_(connectionTest_(head));
+      return json_(head.type === 'save_get' ? saveGet_(head) : savePut_(head));
+    } catch (err) {
+      return json_({ ok: false, error: 'server' });
+    }
+  }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const d = JSON.parse(e.postData.contents);
+    if (d.type === 'check') saveCheck_(d); else saveReport_(d);
+    return json_({ ok: true });
+  } catch (err) {
+    return json_({ ok: false, error: String(err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function saveReport_(d) {
+  const q = d.questions || [], a = d.answers || [], s = d.stats || {};
+  const sh = sheet_(REPORT_SHEET, REPORT_HEADER);
+  sh.appendRow([
+    new Date(), clean_(d.era), clean_(d['class']), clean_(d.number),
+    clean_(a[0]), clean_(a[1]), clean_(a[2]), clean_(d.stats_text),
+    num_(s.families), num_(s.years), num_(s.turns), num_(s.tools_made !== undefined ? s.tools_made : s.polished), num_(s.moves),
+    JSON.stringify(s.picks || {}), clean_(d.version), JSON.stringify(s).slice(0, 2000)
+  ]);
+  saveItems_(d.era, '보고서', q.map(function (t) { return { q: t }; }), null);
+}
+
+function saveCheck_(d) {
+  const sh = sheet_(CHECK_SHEET, CHECK_HEADER);
+  const items = d.items || [], s = d.stats || {}, es = d.essay || {};
+  const row = [new Date(), clean_(d.era), clean_(d.kind), clean_(d['class']), clean_(d.number), '', num_(d.mc_correct), num_(d.essay_score)];
+  for (let i = 0; i < MC; i++) row.push(items[i] ? clean_(items[i].chosen_text) : '');
+  for (let i = 0; i < MC; i++) row.push(items[i] ? (items[i].correct ? 1 : 0) : '');
+  row.push(clean_(es.answer), clean_(es.marks_text || (es.hit || []).join(', ')), clean_(d.stats_text), num_(s.families), num_(s.years), JSON.stringify(s).slice(0, 2000), clean_(d.version),
+    clean_((es.flags || []).join(', ')), JSON.stringify(es.marks || {}));
+  row.push(d.kind === '사후' ? (hasPre_(sh, d.era, d['class'], d.number) ? '있음' : '사전 없음') : '');
+  sh.appendRow(row);
+  const r = sh.getLastRow();
+  sh.getRange(r, C.total + 1).setFormula('=G' + r + '+H' + r);
+  saveItems_(d.era, d.kind, items, es);
+}
+
+// (버전85) 같은 시대·반·번호의 사전 줄이 시트에 있는가 (반은 '5-2'·'5-2반', 번호는 '13'·'13번'을 같게 봄)
+function norm_(v) { return String(v === undefined || v === null ? '' : v).replace(/\s|반|번/g, ''); }
+function hasPre_(sh, era, cls, num) {
+  const last = sh.getLastRow();
+  if (last < 2) return false;
+  const v = sh.getRange(2, 1, last - 1, C.num + 1).getValues();
+  for (let i = 0; i < v.length; i++) {
+    if (String(v[i][C.era]) === String(era) && String(v[i][C.kind]) === '사전' && norm_(v[i][C.cls]) === norm_(cls) && norm_(v[i][C.num]) === norm_(num)) return true;
+  }
+  return false;
+}
+
+// 문항 글·보기를 '문항' 시트에 적어 둡니다(결과 화면이 씀). 시대·확인마다 한 줄.
+function saveItems_(era, kind, items, essay) {
+  const sh = sheet_(ITEM_SHEET, ['시대', '확인', '문항(JSON)']);
+  const data = JSON.stringify({ items: items.map(function (it) { return { q: it.q, topic: it.topic || '', choices: it.choices || [] }; }), essay: essay ? { q: essay.q, topic: essay.topic, words: essay.words || [] } : null });
+  const last = sh.getLastRow();
+  if (last >= 2) {
+    const v = sh.getRange(2, 1, last - 1, 3).getValues();
+    for (let i = 0; i < v.length; i++) {
+      if (String(v[i][0]) === String(era) && String(v[i][1]) === String(kind)) {
+        if (v[i][2] !== data) sh.getRange(i + 2, 3).setValue(data);
+        return;
+      }
+    }
+  }
+  sh.appendRow([clean_(era), clean_(kind), data]);
+}
+
+function sheet_(name, header) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.appendRow(header);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, 1, header.length).setFontWeight('bold');
+  } else if (sh.getLastColumn() < header.length) {
+    sh.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold');
+  }
+  return sh;
+}
+
+// 칸에 =, +, -, @ 로 시작하는 글이 수식으로 바뀌지 않게 막습니다.
+function clean_(v) {
+  const t = v === undefined || v === null ? '' : String(v).slice(0, 2000);
+  return /^[=+\-@]/.test(t) ? "'" + t : t;
+}
+function num_(v) { const n = Number(v); return v === '' || v === undefined || v === null || isNaN(n) ? '' : n; }
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+function rows_(name, width) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, width).getValues();
+}
+function parse_(t) { try { return JSON.parse(t || '{}'); } catch (e) { return {}; } }
+
+// ================================================================ (버전89) 이어 하기 번호와 게임 저장
+const SAVE_SHEET = '이어 하기';
+const SAVE_CHUNK = 45000;   // 시트 한 칸은 5만 자까지라 저장 글을 나누어 적습니다.
+const SAVE_PARTS = 12;
+const SAVE_HEADER = ['이어 하기 번호', '만든 날', '마지막 저장', '저장 내용', '크기(KB)', '판', '요약(JSON)'];
+const S = { code: 0, made: 1, saved: 2, text: 3, kb: 4, rev: 5, info: 6, data: 7 };
+const SAVE_WIDTH = SAVE_HEADER.length + SAVE_PARTS;
+const NO_COL = SAVE_WIDTH + 1;   // (버전90) 저장 글 뒤 칸에 쪽지 차례(1, 2, 3…)를 적습니다.
+const MISS_LIMIT = 300;     // 10분 동안 없는 번호가 이만큼 들어오면 잠시 멈춤
+const MAX_CODES = 400;
+const PIN_LIMIT = 10;       // 10분 동안 틀린 연결 끊기 번호가 이만큼 들어오면 잠시 멈춤
+const TEST_SHEET = '연결 시험';
+// 번호에 쓰는 낱말. 게임의 common/save_words.gd와 같아야 합니다. 바꾸면 이미 나눠 준 번호를 넣을 수 없게 됩니다.
+const WORDS = '가마솥 가방 가위 가을 가지 간장 갈매기 감자 강가 강아지 개구리 개미 거북이 거울 거위 겨울 고구마 고래 고무신 고양이 고추 곡식 공책 과일 과자 구름 구슬 국수 국화 굴뚝 그네 그늘 그릇 그림 기린 기차 김밥 김치 깃발 깃털 까치 꽃게 꽃병 꿀벌 나그네 나룻배 나무 나물 나비 나침반 나팔 낙엽 낙타 낚시 난로 난초 날개 날씨 남산 냄비 냇가 냉면 너구리 넝쿨 노래 노을 노트 녹차 논밭 놀이터 농부 누나 누룽지 눈꽃 눈사람 눈송이 느티나무 늑대 다람쥐 다리미 단추 단풍 달걀 달력 달빛 달팽이 담요 당근 대나무 대문 대추 도끼 도넛 도라지 도마뱀 도시락 도토리 독수리 돌고래 돌담 돌탑 동굴 동전 동화 돛단배 두더지 두루미 두부 둥지 드럼 들꽃 들판 등대 등불 딸기 떡국 뚜껑 뜨개질 라디오 라면 라일락 라켓 램프 럭비 레고 레몬 레이스 로봇 로션 로켓 루비 리본 리어카 리코더 마늘 마당 마루 마을 마이크 마차 만두 만화 망원경 망치 매미 매화 맷돌 머리띠 메뚜기 메밀 메아리 멜론 명절 모과 모닥불 모래 모자 모종 목걸이 목도리 목련 목화 무당벌레 무릎 무지개 문어 물감 물개 물레방아 물방울 물병 미소 미역 민들레 밀가루 바가지 바구니 바나나 바늘 바다 바둑 바람 바위 바지 박쥐 반달 반딧불 반지 발자국 밤송이 밥상 방울 배추 백조 뱃길 버선 버섯 버스 번개 벌집 벚꽃 베개 벼루 별빛 병아리 보름달 보리 보석 보자기 복숭아 봄비 부엉이 부채 북소리 분수 불꽃 붓글씨 붕어 비누 비단 비둘기 비옷 빗자루 빵집 뿌리 사과 사다리 사막 사슴 사자 사진 사탕 산길 산새 산호 살구 상자 상추 새벽 새우 색종이 샘물 생강 생일 생쥐 서랍 서리 석류 선물 선인장 설탕 섬마을 소금 소나기 소나무 소라 소풍 손수건 솔방울 송아지 송편 수박 수염 수첩 숟가락 숲길 시계 시소 식탁 신발 실뜨기 쌍둥이 썰매 씨름 씨앗 아기 아침 악어 안개 안경 안마당 앵두 양말 양배추 양파 언덕 얼음 여름 여우 여치 연꽃 연못 연필 열매 열쇠 염소 엽서 오두막 오리 오이 오징어 옥수수 온돌 올빼미 옹기 옹달샘 완두콩 외투 요리 우물 우산 우유 우체통 운동장 울타리 원숭이 유리 윷놀이 은하수 은행잎 이불 이슬 인형 일기장 잉어 자갈 자두 자석 자전거 작약 잔디 잠자리 장갑 장구 장독 장미 장작 저울 전등 전화 절구 접시 젓가락 제비 조개 조끼 조약돌 족두리 종달새 종이 주머니 주먹밥 주전자 죽순 줄넘기 지갑 지게 지도 지붕 지우개 지팡이 진달래 진주 징검돌 짚신 쪽배 찐빵 차표 참기름 참깨 참새 참외 찻잔 창고 창문 채소 책가방 책갈피 책상 처마 천둥 철봉 철새 첫눈 청개구리 청소 체조 초가집 초록 초승달 초콜릿 촛불 추석 축구 춤사위 치마 친구 칠판 칫솔 카드 카레 카메라 칼국수 캠핑 캥거루 커튼 컴퓨터 컵라면 케이크 코끼리 코뿔소 코스모스 코알라 코트 콧노래 콩나물 콩떡 콩밭 쿠션 쿠키 크레파스 크림 큰북 키다리 타일 타조 탁구 탈춤 태권도 태극기 태양 택배 탬버린 탱자 터널 턱받이 털모자 털실 털장갑 토기 토끼 토란 토마토 톱니 통나무 튀밥 튤립 트럭 파도 파랑 파랑새 파리 파전 판다 팔레트 팔찌 팥죽 팻말 팽이 퍼즐 펭귄 편지 포도 포스터 폭죽 폭포 표범 표지판 풀밭 풀잎 풍경 풍선 풍차 피리 피아노 피자 필통 하늘 하마 학교 한강 한글 한복 한옥 할머니 항아리 해녀 해돋이 해바라기 햄스터 햇살 향기 허수아비 현미경 호두 호랑이 호루라기 호미 호박 호빵 호수 홍시 화가 화분 화살 활쏘기 황소 회오리 효자손 휘파람 흙담 흰쌀밥'.split(' ');
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('선사시대 게임')
+    .addItem('1. 처음 설정 (우리 반 이름)', 'menuSetup')
+    .addItem('2. 이어 하기 번호 만들기', 'menuMakeCodes')
+    .addItem('3. 우리 반 링크 · 학생 쪽지 · 결과 화면 열기', 'menuLinks')
+    .addItem('4. 쪽지 하나만 다시 만들기 (저장은 그대로)', 'menuRenew')
+    .addItem('5. 연결 끊기 번호 보기', 'menuPin')
+    .addSeparator()
+    .addItem('학년 말: 저장과 번호 모두 지우기', 'menuClearSaves')
+    .addToUi();
+}
+
+function props_() { return PropertiesService.getScriptProperties(); }
+function className_() { return String(props_().getProperty('class_name') || '').slice(0, 30); }
+function teacherKey_() { return TEACHER_KEY || props_().getProperty('teacher_key') || ''; }
+function keyOk_(key) { const k = teacherKey_(); return k.length > 0 && String(key) === k; }
+function ensureKey_() {
+  if (!teacherKey_()) props_().setProperty('teacher_key', Utilities.getUuid().replace(/-/g, '').slice(0, 16));
+  return teacherKey_();
+}
+// (버전90) 학생 기기에서 반 연결을 끊을 때 넣는 숫자 6자리. 시트마다 다릅니다.
+function ensurePin_() {
+  if (!props_().getProperty('leave_pin')) props_().setProperty('leave_pin', String(100000 + pick_(900000)));
+  return String(props_().getProperty('leave_pin'));
+}
+
+function menuSetup() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('우리 반 이름', '학생이 연결할 때 보이는 이름입니다. 예: 5학년 2반', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  props_().setProperty('class_name', r.getResponseText().trim().slice(0, 30));
+  ensureKey_();
+  ensurePin_();
+  ui.alert('저장했습니다. 다음은 2번 메뉴에서 이어 하기 번호를 만들어 주세요.');
+}
+
+function menuMakeCodes() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('이어 하기 번호 만들기', '학생 수를 숫자로 적어 주세요. 이미 만든 번호는 그대로 두고 더 만듭니다.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const n = Math.floor(Number(r.getResponseText().trim()));
+  if (!(n >= 1 && n <= 200)) { ui.alert('1부터 200까지의 숫자로 적어 주세요.'); return; }
+  const made = makeCodes_(n);
+  ui.alert(made + '개를 만들었습니다. 3번 메뉴에서 학생 쪽지를 인쇄할 수 있습니다.');
+}
+
+function menuLinks() {
+  const ui = SpreadsheetApp.getUi();
+  const key = ensureKey_();
+  const url = execUrl_();
+  if (!url) { ui.alert('아직 웹 앱으로 배포하지 않았습니다. Apps Script 화면에서 [배포 → 새 배포 → 웹 앱]을 먼저 해 주세요.'); return; }
+  ui.alert('선생님만 보는 주소입니다. 복사해서 새 탭에 여세요. 학생에게 알려 주지 마세요.\n\n' +
+    '우리 반 링크 · 학생 쪽지\n' + url + '?key=' + key + '&page=cards\n\n결과 화면\n' + url + '?key=' + key);
+}
+
+// (버전90) 쪽지를 잃어버린 학생의 번호만 바꿉니다. 저장과 쪽지 차례는 그대로 남습니다.
+function menuRenew() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('쪽지 하나만 다시 만들기', '쪽지에 적힌 차례(예: 7)나 예전 번호(예: 토기-사슴-강가)를 적어 주세요.\n예전 번호는 바로 쓸 수 없게 되고, 게임 저장은 새 번호로 이어집니다.', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  const out = renewCode_(r.getResponseText());
+  if (!out) { ui.alert('그런 쪽지가 없습니다. 3번 메뉴의 학생 쪽지 화면에서 차례를 확인해 주세요.'); return; }
+  const url = execUrl_();
+  ui.alert('쪽지 ' + out.no + '의 새 번호입니다.\n\n' + out.code.split('-').join(' · ') +
+    (url ? '\n\n이 쪽지만 인쇄하려면 아래 주소를 새 탭에 여세요. 학생에게 알려 주지 마세요.\n' + url + '?key=' + ensureKey_() + '&page=cards&only=' + out.no : ''));
+}
+
+function menuPin() {
+  SpreadsheetApp.getUi().alert('연결 끊기 번호: ' + ensurePin_() + '\n\n학생 기기에서 우리 반 연결을 끊을 때 넣는 번호입니다. 선생님만 알고 계세요.');
+}
+
+function menuClearSaves() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.alert('저장과 이어 하기 번호를 모두 지울까요?', '되돌릴 수 없습니다. 사전·사후 확인과 보고서는 지우지 않습니다.', ui.ButtonSet.YES_NO);
+  if (r !== ui.Button.YES) return;
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SAVE_SHEET);
+  if (sh && sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, Math.min(NO_COL, sh.getMaxColumns())).clearContent();
+  ui.alert('모두 지웠습니다.');
+}
+
+// 배포한 주소(/exec). 배포 전이거나 시험용 주소(/dev)면 ''.
+function execUrl_() {
+  const u = String(ScriptApp.getService().getUrl() || '');
+  return /\/exec$/.test(u) ? u : '';
+}
+
+function saveSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(SAVE_SHEET);
+  if (sh) return sh;
+  sh = ss.insertSheet(SAVE_SHEET);
+  if (sh.getMaxColumns() < NO_COL) sh.insertColumnsAfter(sh.getMaxColumns(), NO_COL - sh.getMaxColumns());
+  sh.getRange(1, 1, 1, SAVE_HEADER.length).setValues([SAVE_HEADER]).setFontWeight('bold');
+  sh.setFrozenRows(1);
+  sh.hideColumns(S.info + 1, SAVE_WIDTH - S.info + 1);   // 저장 글은 길어서 숨겨 둡니다.
+  return sh;
+}
+
+function normCode_(v) {
+  const w = String(v || '').split(/\s*[-·]\s*/).map(function (x) { return x.trim(); });
+  return w.length === 3 && w.every(function (x) { return WORDS.indexOf(x) >= 0; }) ? w.join('-') : '';
+}
+
+function codes_(sh) {
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, 1, last - 1, 1).getValues().map(function (r) { return String(r[0]).trim(); });
+}
+
+// 0~n-1 가운데 하나. Math.random은 짐작될 수 있어 UUID에서 뽑습니다.
+function pick_(n) { return parseInt(Utilities.getUuid().replace(/-/g, '').slice(0, 8), 16) % n; }
+
+function makeCodes_(n) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = saveSheet_();
+    const used = {};
+    const have = codes_(sh);
+    let live = 0;
+    have.forEach(function (c) { if (c) { used[c] = true; live++; } });
+    let no = cardNos_(sh).reduce(function (m, x) { return Math.max(m, x); }, 0);
+    n = Math.max(0, Math.min(n, MAX_CODES - live));
+    const rows = [];
+    while (rows.length < n) rows.push([newCode_(used), new Date(), '', '아직 저장 없음', '', 0]);
+    if (rows.length) {
+      const at = sh.getLastRow() + 1;
+      sh.getRange(at, 1, rows.length, 6).setValues(rows);
+      sh.getRange(at, NO_COL, rows.length, 1).setValues(rows.map(function () { return [++no]; }));
+    }
+    return rows.length;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 아직 쓰지 않은 번호 하나. used에 적어 둡니다.
+function newCode_(used) {
+  for (;;) {
+    const a = pick_(WORDS.length), b = pick_(WORDS.length), c = pick_(WORDS.length);
+    if (a === b || b === c || a === c) continue;
+    const code = WORDS[a] + '-' + WORDS[b] + '-' + WORDS[c];
+    if (used[code]) continue;
+    used[code] = true;
+    return code;
+  }
+}
+
+// (버전90) 줄마다 쪽지 차례. 버전89에서 만든 줄처럼 아직 없으면 차례대로 적어 둡니다.
+function cardNos_(sh) {
+  const codes = codes_(sh);
+  if (!codes.length) return [];
+  if (sh.getMaxColumns() < NO_COL) sh.insertColumnsAfter(sh.getMaxColumns(), NO_COL - sh.getMaxColumns());
+  const range = sh.getRange(2, NO_COL, codes.length, 1);
+  const nos = range.getValues().map(function (r) { return Number(r[0]) || 0; });
+  let max = nos.reduce(function (m, x) { return Math.max(m, x); }, 0), changed = false;
+  codes.forEach(function (c, i) { if (c && !nos[i]) { nos[i] = ++max; changed = true; } });
+  if (changed) range.setValues(nos.map(function (x) { return [x || '']; }));
+  return nos;
+}
+
+// 쪽지 차례나 예전 번호로 줄을 찾아 번호만 바꿉니다. {no, code} 또는 null
+function renewCode_(text) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const sh = saveSheet_(), codes = codes_(sh), nos = cardNos_(sh);
+    const t = String(text || '').trim();
+    const at = /^[0-9]{1,4}$/.test(t) ? nos.indexOf(Number(t)) : (normCode_(t) ? codes.indexOf(normCode_(t)) : -1);
+    if (at < 0 || !codes[at]) return null;
+    const used = {};
+    codes.forEach(function (c) { if (c) used[c] = true; });
+    const code = newCode_(used);
+    sh.getRange(at + 2, 1).setValue(code);
+    return { no: nos[at], code: code };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// (버전90) 학생 기기의 연결 끊기: 선생님만 아는 번호가 맞는지 봅니다.
+function leave_(d) {
+  const cache = CacheService.getScriptCache();
+  const miss = Number(cache.get('pin_miss') || 0);
+  if (miss >= PIN_LIMIT) return { ok: false, error: 'busy' };
+  if (String(d.pin || '') === ensurePin_()) return { ok: true };
+  cache.put('pin_miss', String(miss + 1), 600);
+  return { ok: false, error: 'bad_pin' };
+}
+
+// (버전90) 연결 시험: 저장만큼 긴 글을 받아 시트에 적었다가 다시 읽어 봅니다. 학생 자료는 건드리지 않습니다.
+function connectionTest_(d) {
+  const data = String(d.data || '');
+  if (!/^[A-Za-z0-9+\/]+={0,2}$/.test(data) || data.length > 200000) return { ok: false, error: 'bad_data' };
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const sh = sheet_(TEST_SHEET, ['마지막 연결 시험', '받은 글자 수', '시험 글']);
+    const part = data.slice(0, SAVE_CHUNK), stamp = new Date();
+    sh.getRange(2, 1, 1, 3).setValues([[stamp, data.length, 's' + part]]);
+    const back = sh.getRange(2, 1, 1, 3).getValues()[0];
+    const same = Number(back[1]) === data.length && String(back[2]) === 's' + part;
+    sh.getRange(2, 3).setValue('');
+    const codes = codes_(saveSheet_()).filter(function (c) { return normCode_(c); }).length;
+    return { ok: same, error: same ? '' : 'not_same', size: data.length, codes: codes, name: className_(), version: CODE_VERSION };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// 번호의 줄 번호. 없으면 0, 없는 번호가 너무 많이 들어오는 중이면 -1.
+function findCode_(sh, code) {
+  const cache = CacheService.getScriptCache();
+  const miss = Number(cache.get('miss') || 0);
+  if (miss >= MISS_LIMIT) return -1;
+  const at = code ? codes_(sh).indexOf(code) : -1;
+  if (at >= 0) return at + 2;
+  cache.put('miss', String(miss + 1), 600);
+  return 0;
+}
+
+function text_(v, n) { return String(v === undefined || v === null ? '' : v).replace(/[^0-9A-Za-z가-힣 .:]/g, '').slice(0, n); }
+function saveInfo_(i) {
+  i = i || {};
+  return { era: text_(i.era, 10), year: num_(i.year) || 0, season: text_(i.season, 4), turn: num_(i.turn) || 0, families: num_(i.families) || 0,
+    saved: text_(i.saved, 30), unix: num_(i.unix) || 0, lessons: num_(i.lessons) || 0,
+    done: list_(i.done), cleared: list_(i.cleared) };
+}
+function list_(a) { return Array.isArray(a) ? a.slice(0, 12).map(function (x) { return text_(x, 10); }) : []; }
+function infoText_(i) {
+  const g = i.era ? i.era + ' ' + i.year + '년째 ' + i.season + ' · ' + i.families + '가족' : '게임 저장 없음';
+  return g + ' · 마친 차시 ' + i.lessons + '개';
+}
+
+function saveGet_(d) {
+  const sh = saveSheet_();
+  const at = findCode_(sh, normCode_(d.code));
+  if (at <= 0) return { ok: false, error: at < 0 ? 'busy' : 'no_code' };
+  const row = sh.getRange(at, 1, 1, SAVE_WIDTH).getValues()[0];
+  const rev = Number(row[S.rev]) || 0;
+  const out = { ok: true, rev: rev, name: className_(), info: rev ? parse_(row[S.info]) : {} };
+  if (rev && Number(d.have) !== rev) out.data = row.slice(S.data).map(function (p) { return String(p).slice(1); }).join('');
+  return out;
+}
+
+// base: 이 기기가 마지막으로 맞춘 판. 그 사이 다른 기기가 올렸으면 덮어쓰지 않고 알려 줍니다(force면 덮어씀).
+function savePut_(d) {
+  const data = String(d.data || '');
+  if (!/^[A-Za-z0-9+\/]+={0,2}$/.test(data)) return { ok: false, error: 'bad_data' };
+  if (data.length > SAVE_CHUNK * SAVE_PARTS) return { ok: false, error: 'too_big' };
+  const sh = saveSheet_();
+  const at = findCode_(sh, normCode_(d.code));
+  if (at <= 0) return { ok: false, error: at < 0 ? 'busy' : 'no_code' };
+  const old = sh.getRange(at, 1, 1, SAVE_HEADER.length).getValues()[0];
+  const rev = Number(old[S.rev]) || 0;
+  if (rev !== Number(d.base || 0) && !d.force) return { ok: false, error: 'conflict', rev: rev, info: parse_(old[S.info]) };
+  const info = saveInfo_(d.info);
+  const parts = [];
+  for (let i = 0; i < SAVE_PARTS; i++) {
+    const p = data.substr(i * SAVE_CHUNK, SAVE_CHUNK);
+    parts.push(p ? 's' + p : '');      // 앞에 s: 칸이 수식으로 바뀌지 않게
+  }
+  sh.getRange(at, S.saved + 1, 1, SAVE_WIDTH - S.saved)
+    .setValues([[new Date(), infoText_(info), Math.round(data.length / 1024), rev + 1, JSON.stringify(info)].concat(parts)]);
+  return { ok: true, rev: rev + 1 };
+}
+
+// 우리 반 링크와 학생 쪽지(인쇄용). 링크의 # 뒤는 웹 서버로 보내지지 않습니다.
+function classLink_(code) {
+  const m = /\/macros\/s\/([^\/]+)\/exec$/.exec(execUrl_()) || /\/s\/([^\/]+)\/exec$/.exec(execUrl_());
+  if (!m) return '';
+  return GAME_URL + '#c=' + m[1] + (code ? '&n=' + encodeURIComponent(code) : '');
+}
+function html_(s) { return String(s).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
+function cardsHtml_(key, only) {
+  const sh = saveSheet_(), nos = cardNos_(sh);
+  const list = codes_(sh).map(function (c, i) { return { code: c, no: nos[i] }; })
+    .filter(function (x) { return normCode_(x.code) && (!only || x.no === only); });
+  const link = classLink_('');
+  const card = function (x) {
+    return '<div class="card"><div class="qr" data-u="' + html_(classLink_(x.code)) + '"></div><div><small>쪽지 ' + x.no + ' · 이어 하기 번호</small><b>' +
+      html_(x.code.split('-').join(' · ')) + '</b><small>다른 사람에게 보여 주지 마세요</small></div></div>';
+  };
+  return '<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><base target="_top">' +
+    '<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></' + 'script>' +
+    '<style>body{font-family:sans-serif;margin:24px;color:#2a2a22}h1{font-size:26px}h2{font-size:20px;margin-top:28px}.top{display:flex;gap:28px;align-items:center;flex-wrap:wrap}' +
+    '#link{width:min(640px,90vw);font-size:15px;padding:8px}button{font-size:16px;padding:8px 16px}.cards{display:grid;grid-template-columns:repeat(2,1fr);gap:0}' +
+    '.card{display:flex;gap:14px;align-items:center;border:1px dashed #999;padding:12px;break-inside:avoid}.card b{display:block;font-size:21px;margin:8px 0}.card small{color:#555}' +
+    '@media print{.no{display:none}body{margin:0}}</style></head><body>' +
+    '<div class="no"><h1>' + html_(className_() || '우리 반') + ' · 게임 연결</h1>' +
+    '<p>선생님만 보는 화면입니다. 이 주소를 학생에게 알려 주지 마세요.</p>' +
+    '<h2>우리 반 링크</h2><div class="top"><div class="qr" data-u="' + html_(link) + '"></div><div><input id="link" readonly value="' + html_(link) + '"><p>' +
+    '<button onclick="var i=document.getElementById(\'link\');i.select();document.execCommand(\'copy\');this.textContent=\'복사했습니다\'">링크 복사</button></p>' +
+    '<p>학생이 이 링크로 들어오면 저장과 보고서가 선생님 드라이브로 옵니다.</p>' +
+    '<p>연결 끊기 번호: <b id="pin">' + ensurePin_() + '</b> (학생 기기에서 연결을 끊을 때 선생님이 넣습니다)</p></div></div>' +
+    '<h2>학생 쪽지 ' + list.length + '장</h2><p>한 장씩 잘라 나누어 주세요. QR로 들어오면 우리 반 연결과 이어 하기 번호가 함께 들어갑니다. 누구에게 어떤 쪽지를 주었는지는 종이에만 적어 두시는 것이 안전합니다. 쪽지를 잃어버린 학생은 시트 메뉴 [선사시대 게임 → 4]에서 그 쪽지만 다시 만들면 됩니다. 저장은 그대로 남습니다.</p>' +
+    '<p><button onclick="window.print()">쪽지 인쇄</button></p>' + (list.length ? '' : '<p>아직 만든 번호가 없습니다. 시트 메뉴 [선사시대 게임 → 2]에서 만들어 주세요.</p>') + '</div>' +
+    '<div class="cards">' + list.map(card).join('') + '</div>' +
+    '<script>document.querySelectorAll(".qr").forEach(function(d){if(!d.dataset.u)return;if(window.QRCode)new QRCode(d,{text:d.dataset.u,width:132,height:132,correctLevel:QRCode.CorrectLevel.L});else d.textContent="QR을 만들지 못했습니다";});</' + 'script>' +
+    '</body></html>';
+}
+
+// ---------------------------------------------------------------- 결과 화면 (선생님용)
+function doGet(e) {
+  const key = (e && e.parameter && e.parameter.key) || '';
+  if (e && e.parameter && e.parameter.hello) return json_({ ok: true, saves: true, version: CODE_VERSION, name: className_() });
+  if (!keyOk_(key)) {
+    return ContentService.createTextOutput('선사시대 보고서 받는 곳이 켜져 있어요. 결과 화면은 이 주소 끝에 ?key=비밀번호 를 붙여 여세요.');
+  }
+  if (e.parameter.page === 'cards') {
+    return HtmlService.createHtmlOutput(cardsHtml_(key, Number(e.parameter.only) || 0)).setTitle('우리 반 링크와 학생 쪽지')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  }
+  const t = HtmlService.createHtmlOutput(DASHBOARD_HTML.replace('__KEY__', key));
+  return t.setTitle('선사시대 학습 결과').setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+// 보고서 답에 나온 낱말 묶음 (시대·문항별).
+const KEYWORDS = {
+  '구석기': [
+    [['돌을 깨뜨려 만듦', ['깨뜨', '떼어', '떼서', '내리쳐', '쳐서', '깨서']], ['주먹 도끼', ['주먹']], ['사냥·가죽', ['사냥', '짐승', '가죽', '고기']],
+     ['자르기·땅 파기', ['자르', '찍', '땅', '파는', '캐']], ['열매·나무 모으기', ['열매', '나무', '뿌리', '조개']]],
+    [['먹을거리가 줄어서', ['먹을', '식량', '열매', '사냥감', '동물', '고기', '먹이', '음식']], ['맹수 때문에', ['맹수', '늑대', '곰']],
+     ['추위·날씨', ['추위', '추워', '춥', '겨울', '날씨']], ['살 곳 찾기', ['동굴', '막집', '살 곳', '집']]],
+    [['농사', ['농사', '곡식', '밭', '씨앗', '씨를', '기장']], ['정착·움집', ['정착', '움집', '마을', '한곳', '한 곳']],
+     ['간석기', ['간석기', '갈아', '갈돌', '돌낫']], ['토기', ['토기', '그릇']], ['가축·고기잡이', ['개를', '가축', '물고기', '그물', '고기잡이']]]
+  ],
+  '신석기': [
+    [['음식 담기·저장', ['담', '저장', '보관', '모아', '썩']], ['조리', ['끓', '익혀', '조리', '요리']], ['농사 도구', ['괭이', '낫', '밭', '농사', '갈아']],
+     ['곡식 갈기', ['갈돌', '갈판', '가루']], ['나무·물고기', ['도끼', '나무', '그물', '물고기']]],
+    [['농사짓기 좋아서', ['농사', '밭', '곡식', '씨']], ['물이 있어서', ['물', '강', '바다']], ['물고기·조개', ['물고기', '조개', '고기잡이']],
+     ['큰비·흉년·사슴', ['큰비', '홍수', '흉년', '가뭄', '사슴']], ['함께 살기', ['마을', '함께', '움집', '정착']]],
+    [['청동·금속', ['청동', '구리', '주석', '금속']], ['지배자·계급', ['지배', '족장', '우두머리', '계급', '부자', '빈부']],
+     ['전쟁·싸움', ['전쟁', '싸움', '싸우', '무기', '검']], ['고인돌', ['고인돌', '무덤']], ['벼농사', ['벼', '쌀', '논']]]
+  ],
+  // (버전65) 청동기 끝 보고서: 다스리는 사람이 생긴 까닭 / 싸움이 잦아진 까닭 / 내가 만든 8조법 조항
+  '청동기': [
+    [['곡식이 남음', ['곡식', '남는', '쌓', '창고', '많이']], ['청동은 귀함', ['청동', '귀', '거울', '방울', '검']], ['족장·제사장', ['족장', '제사장', '지배', '우두머리', '다스']],
+     ['고인돌·사람 부리기', ['고인돌', '무덤', '부려', '부리', '일꾼']], ['계급', ['계급', '신분', '빈부', '차이']]],
+    [['곡식·땅 빼앗기', ['빼앗', '곡식', '땅', '창고']], ['마을 넓히기', ['차지', '정복', '넓히', '마을을']], ['무기', ['무기', '동검', '검', '전사']],
+     ['들고일어남·마음', ['반란', '들고일어', '떨어져', '마음', '불만']], ['아우르기', ['통합', '나눠', '나누', '지켜']]],
+    [['생명', ['생명', '죽이', '죽인', '목숨']], ['재산·물건', ['물건', '훔치', '재산', '곡식']], ['갚기·벌', ['갚', '벌', '노비', '사형', '내야']],
+     ['질서·약속', ['질서', '약속', '평화', '싸우지']], ['까닭 씀', ['왜냐', '때문', '까닭', '해서']]]
+  ],
+  // (버전67) 철기 끝 보고서: 철·덩이쇠의 도움 / 왕 중심 나라 체제 / 한강 유역과 삼국
+  '철기': [
+    [['무기·갑옷', ['무기', '갑옷', '칼', '창', '투구']], ['덩이쇠·사고팔기', ['덩이쇠', '사고', '팔', '시장', '돈', '교역']], ['싸움에서 이김', ['이기', '이겨', '차지', '정복', '세져', '강해']],
+     ['도구·농사', ['도구', '농기구', '농사', '곡식']], ['조공·연맹', ['조공', '연맹', '바치']]],
+    [['왕 세우기', ['왕']], ['율령·법', ['율령', '법', '규칙']], ['성 쌓기', ['성', '토성', '도읍']],
+     ['연맹·조공', ['연맹', '조공', '바치', '약속']], ['마을 넓히기·관리', ['마을', '차지', '관리', '넓히', '다스']]],
+    [['넓은 평야·농사', ['평야', '농사', '곡식', '들']], ['교류·중국', ['교류', '중국', '바다', '배', '바닷길']], ['차지하려 다툼', ['차지', '빼앗', '다투', '싸우']],
+     ['삼국과 가야', ['고구려', '백제', '신라', '가야', '삼국']], ['통합·발전', ['통합', '합쳐', '커', '발전', '통일']]]
+  ],
+  // (버전75) 삼국 끝 보고서: 어떤 나라가 되었나 / 신분에 따른 생활 / 싸움의 얻음·잃음과 그 뒤
+  '삼국': [
+    [['나라 이름', ['고구려', '백제', '신라', '가야']], ['한강·땅', ['한강', '땅', '넓', '정복', '차지']], ['교류·바닷길', ['중국', '왜', '교류', '배', '바닷길', '덩이쇠']],
+     ['불교·문화', ['불교', '절', '탑', '고분', '비석']], ['까닭 씀', ['왜냐', '때문', '까닭', '해서']]],
+    [['귀족', ['귀족', '기와집', '비단', '벼슬']], ['평민', ['평민', '초가집', '세금', '잡곡', '농사']], ['천민', ['천민', '노비']],
+     ['견주기', ['달랐', '다르', '보다', '차이']], ['신분', ['신분']]],
+    [['얻은 것', ['얻', '차지', '넓', '곡식', '땅']], ['잃은 것', ['잃', '다치', '죽', '빼앗', '불만', '들고일어']], ['판단', ['이로', '해로', '좋았', '나빴', '손해']],
+     ['신라의 통일', ['통일']], ['발해', ['발해', '대조영']]]
+  ]
+};
+
+// 게임 기록과 점수의 관계 (사후 확인). [보여 줄 글, 기록 조건, 'A 무리' 이름, 'B 무리' 이름, 문항 번호들(0부터) 또는 -1(총점)]
+const RELATIONS = {
+  '구석기': [
+    ['거처에서 역할을 바꿔 본 학생과 아닌 학생의 도구 문항(1·2번) 정답률', function (s) { return sum_(s.picks) > 0; }, '바꿔 봄', '안 바꿈', [0, 1]],
+    ['거처를 2번 넘게 옮긴 학생과 아닌 학생의 옮겨 다닌 까닭(3번) 정답률', function (s) { return (s.moves || 0) >= 2; }, '2번 넘게 옮김', '덜 옮김', [2]],
+    ['10가족 넘게 키운 학생과 아닌 학생의 사후 총점', function (s) { return (s.families || 0) >= 10; }, '10가족 이상', '10가족 미만', -1]
+  ],
+  '신석기': [
+    ['간석기를 3종류 만든 학생과 아닌 학생의 도구 문항(1번) 정답률', function (s) { return (s.polished || 0) >= 3; }, '3종류', '3종류 미만', [0]],
+    ['토기를 3개 넘게 만든 학생과 아닌 학생의 토기 문항(2번) 정답률', function (s) { return (s.pottery || 0) >= 3; }, '3개 이상', '3개 미만', [1]],
+    ['밭을 3곳 넘게 일군 학생과 아닌 학생의 농사 문항(3번) 정답률', function (s) { return (s.fields || 0) >= 3; }, '3곳 이상', '3곳 미만', [2]],
+    ['25가족에 닿은 학생과 아닌 학생의 사후 총점', function (s) { return (s.families || 0) >= 25; }, '25가족 이상', '25가족 미만', -1]
+  ],
+  // (버전65) 청동기 사후: 2번 고인돌, 6번 8조법
+  '청동기': [
+    ['고인돌을 세운 학생과 아닌 학생의 고인돌 문항(2번) 정답률', function (s) { return !!s.dolmen; }, '고인돌 세움', '못 세움', [1]],
+    ['대족장(우리 마을 3곳)이 된 학생과 아닌 학생의 사후 총점', function (s) { return !!s.great_chief; }, '대족장', '대족장 못 됨', -1],
+    ['차지한 마을이 들고일어난 적 있는 학생과 아닌 학생의 사후 총점', function (s) { return (s.rebellions || 0) > 0; }, '들고일어남 겪음', '안 겪음', -1]
+  ],
+  // (버전67) 철기 사후: 3번 덩이쇠, 4번 연맹, 5번 한강 유역
+  '철기': [
+    ['덩이쇠를 5개 넘게 만든 학생과 아닌 학생의 덩이쇠 문항(3번) 정답률', function (s) { return (s.ingots || 0) >= 5; }, '5개 이상', '5개 미만', [2]],
+    ['연맹을 맺어 본 학생과 아닌 학생의 연맹 문항(4번) 정답률', function (s) { return (s.leagues || 0) > 0; }, '연맹 맺음', '안 맺음', [3]],
+    ['한강 유역을 차지한 학생과 아닌 학생의 한강 문항(5번) 정답률', function (s) { return !!s.han; }, '차지함', '못 차지함', [4]],
+    ['나라의 틀(왕·성·마을 4곳)을 다 갖춘 학생과 아닌 학생의 사후 총점', function (s) { return !!s.king && !!s.castle && (s.villages || 0) >= 4; }, '다 갖춤', '못 갖춤', -1]
+  ],
+  // (버전75) 삼국 사후: 1번 불교, 4번 가야의 끝, 6번 한강
+  '삼국': [
+    ['불교를 받아들인 학생과 아닌 학생의 불교 문항(1번) 정답률', function (s) { return !!s.buddhism; }, '받아들임', '아직', [0]],
+    ['한강 유역을 차지한 학생과 아닌 학생의 한강 문항(6번) 정답률', function (s) { return !!s.han; }, '차지함', '못 차지함', [5]],
+    ['싸움을 5번 넘게 한 학생과 아닌 학생의 사후 총점', function (s) { return (s.wars || 0) >= 5; }, '5번 넘게', '덜 싸움', -1]
+  ]
+};
+function sum_(o) { let n = 0; Object.keys(o || {}).forEach(function (k) { n += Number(o[k]) || 0; }); return n; }
+
+// 결과 화면이 부르는 함수: 시대·반으로 거른 값.
+function getData(key, era, cls) {
+  if (!keyOk_(key)) throw new Error('비밀번호가 맞지 않아요');
+  const checks = rows_(CHECK_SHEET, CHECK_HEADER.length);
+  const reports = rows_(REPORT_SHEET, REPORT_HEADER.length);
+  const itemRows = rows_(ITEM_SHEET, 3);
+  const eras = {}, classes = {};
+  checks.forEach(function (r) { if (r[C.era] !== '') eras[r[C.era]] = true; if (r[C.cls] !== '') classes[String(r[C.cls])] = true; });
+  reports.forEach(function (r) { if (r[1] !== '') eras[r[1]] = true; if (r[2] !== '') classes[String(r[2])] = true; });
+  const order = ['구석기', '신석기', '청동기', '철기', '삼국'];
+  const eraList = Object.keys(eras).sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); });
+  if (!era) era = eraList[0] || '구석기';
+  const out = { era: era, eras: eraList, classes: Object.keys(classes).sort(), items: {}, check: {}, pairs: [], relations: [], report: null };
+  itemRows.forEach(function (r) { if (String(r[0]) === era) out.items[String(r[1])] = parse_(r[2]); });
+
+  // 같은 반·번호는 가장 나중 것만 셉니다(다시 푼 경우).
+  const latest = {};
+  checks.forEach(function (r) {
+    if (String(r[C.era]) !== era || (cls && String(r[C.cls]) !== cls)) return;
+    latest[r[C.kind] + '|' + r[C.cls] + '|' + r[C.num]] = r;
+  });
+  ['사전', '사후'].forEach(function (kind) {
+    const rs = Object.keys(latest).filter(function (k) { return k.indexOf(kind + '|') === 0; }).map(function (k) { return latest[k]; });
+    const info = out.items[kind] || { items: [] };
+    const res = { count: rs.length, avg: 0, avgMc: 0, avgEssay: 0, rate: [], choices: [], max: MC + 2, words: [], listOnly: 0, unknown: 0 };
+    const wq = ((info.essay || {}).words || []), wc = {};
+    wq.forEach(function (w) { wc[w] = { ok: 0, part: 0 }; });
+    let t = 0, m = 0, es = 0;
+    const okCount = [], picked = [];
+    for (let i = 0; i < MC; i++) { okCount.push(0); picked.push({}); }
+    rs.forEach(function (r) {
+      const mc = Number(r[C.mc]) || 0, e = Number(r[C.essay]) || 0;
+      // (버전71) 서술 낱말 ○·△
+      const mk = parse_(r[C.marks]);
+      Object.keys(mk).forEach(function (w) { if (!wc[w]) wc[w] = { ok: 0, part: 0 }; if (mk[w] === '○') wc[w].ok++; else if (mk[w] === '△') wc[w].part++; });
+      const fl = String(r[C.flags] || '');
+      if (fl.indexOf('낱말만 씀') >= 0) res.listOnly++;
+      if (fl.indexOf('모르겠어요') >= 0) res.unknown++;
+      m += mc; es += e; t += mc + e;
+      for (let i = 0; i < MC; i++) {
+        if (Number(r[C.ok + i]) === 1) okCount[i]++;
+        const a = String(r[C.ans + i] || '');
+        if (a) picked[i][a] = (picked[i][a] || 0) + 1;
+      }
+    });
+    if (rs.length) { res.avg = t / rs.length; res.avgMc = m / rs.length; res.avgEssay = es / rs.length; }
+    res.words = Object.keys(wc).map(function (w) { return { word: w, ok: rs.length ? Math.round(wc[w].ok * 100 / rs.length) : 0, part: rs.length ? Math.round(wc[w].part * 100 / rs.length) : 0 }; });
+    for (let i = 0; i < MC; i++) {
+      res.rate.push(rs.length ? Math.round(okCount[i] * 100 / rs.length) : 0);
+      const it = info.items[i] || {};
+      const labels = (it.choices && it.choices.length) ? it.choices.slice() : Object.keys(picked[i]);
+      res.choices.push({ q: it.q || ((i + 1) + '번'), topic: it.topic || '', correct: (it.choices || [])[0] || '', labels: labels, counts: labels.map(function (l) { return picked[i][l] || 0; }) });
+    }
+    out.check[kind] = res;
+  });
+
+  // 학생별 사전·사후 짝
+  const byStudent = {};
+  Object.keys(latest).forEach(function (k) {
+    const r = latest[k], id = r[C.cls] + '|' + r[C.num];
+    byStudent[id] = byStudent[id] || { cls: String(r[C.cls]), num: String(r[C.num]) };
+    byStudent[id][r[C.kind]] = (Number(r[C.mc]) || 0) + (Number(r[C.essay]) || 0);
+  });
+  out.pairs = Object.keys(byStudent).map(function (k) { return byStudent[k]; }).sort(function (a, b) {
+    return a.cls === b.cls ? (Number(a.num) || 0) - (Number(b.num) || 0) : (a.cls < b.cls ? -1 : 1);
+  });
+
+  // 게임 기록과 사후 점수
+  const post = Object.keys(latest).filter(function (k) { return k.indexOf('사후|') === 0; }).map(function (k) { return latest[k]; });
+  (RELATIONS[era] || []).forEach(function (rel) {
+    const g = [{ n: 0, ok: 0, tot: 0, score: 0 }, { n: 0, ok: 0, tot: 0, score: 0 }];
+    post.forEach(function (r) {
+      const s = parse_(r[C.stats]);
+      const x = g[rel[1](s) ? 0 : 1];
+      x.n++;
+      x.score += (Number(r[C.mc]) || 0) + (Number(r[C.essay]) || 0);
+      if (rel[4] !== -1) rel[4].forEach(function (i) { x.tot++; if (Number(r[C.ok + i]) === 1) x.ok++; });
+    });
+    const val = function (x) { return x.n ? (rel[4] === -1 ? x.score / x.n : Math.round(x.ok * 100 / Math.max(1, x.tot))) : null; };
+    out.relations.push({ text: rel[0], a: rel[2], b: rel[3], total: rel[4] === -1, av: val(g[0]), an: g[0].n, bv: val(g[1]), bn: g[1].n });
+  });
+
+  // 시대 끝 보고서
+  const rr = reports.filter(function (r) { return String(r[1]) === era && (!cls || String(r[2]) === cls); });
+  const kw = KEYWORDS[era] || [[], [], []];
+  const rep = { count: rr.length, avgFamilies: 0, avgTurns: 0, questions: ((out.items['보고서'] || {}).items || []).map(function (x) { return x.q; }), keywords: [[], [], []], answers: [[], [], []] };
+  const cnt = kw.map(function (grp) { return grp.map(function () { return 0; }); }), other = [0, 0, 0];
+  let f = 0, tt = 0;
+  rr.forEach(function (r) {
+    f += Number(r[8]) || 0; tt += Number(r[10]) || 0;
+    for (let q = 0; q < 3; q++) {
+      const ans = String(r[4 + q] || '');
+      if (ans) rep.answers[q].push(ans);
+      let hit = false;
+      (kw[q] || []).forEach(function (grp, i) { if (grp[1].some(function (w) { return ans.indexOf(w) >= 0; })) { cnt[q][i]++; hit = true; } });
+      if (!hit && ans) other[q]++;
+    }
+  });
+  if (rr.length) { rep.avgFamilies = f / rr.length; rep.avgTurns = tt / rr.length; }
+  for (let q = 0; q < 3; q++) {
+    rep.keywords[q] = (kw[q] || []).map(function (grp, i) { return [grp[0], cnt[q][i]]; }).concat([['그 밖의 답', other[q]]]);
+    rep.answers[q] = rep.answers[q].slice(-40).reverse();
+  }
+  out.report = rep;
+  return out;
+}
+
+// (버전90) 학생 진행: 게임 저장(쪽지 차례로)과 사전·사후 확인·보고서(반·번호로). 이어 하기 번호(낱말)는 화면에 내보내지 않습니다.
+const ERAS = ['구석기', '신석기', '청동기', '철기', '삼국'];
+function getProgress(key, cls) {
+  if (!keyOk_(key)) throw new Error('비밀번호가 맞지 않아요');
+  const sh = saveSheet_(), nos = cardNos_(sh), last = sh.getLastRow();
+  const saves = (last < 2 ? [] : sh.getRange(2, 1, last - 1, SAVE_HEADER.length).getValues()).map(function (r, i) {
+    const f = saveInfo_(parse_(r[S.info])), rev = Number(r[S.rev]) || 0;
+    if (!normCode_(r[S.code])) return null;
+    return { no: nos[i], rev: rev, era: f.era, year: f.year, season: f.season, families: f.families, lessons: f.lessons, done: f.done, cleared: f.cleared,
+      when: rev && r[S.saved] ? new Date(r[S.saved]).getTime() : 0 };
+  }).filter(function (x) { return x; }).sort(function (a, b) { return a.no - b.no; });
+  const by = {};
+  const put = function (c, n, era, what) {
+    if (ERAS.indexOf(String(era)) < 0 || (cls && norm_(c) !== norm_(cls))) return;
+    const id = norm_(c) + '|' + norm_(n);
+    by[id] = by[id] || { cls: String(c), num: String(n), marks: {} };
+    by[id].marks[era + what] = true;
+  };
+  rows_(CHECK_SHEET, C.num + 1).forEach(function (r) { put(r[C.cls], r[C.num], r[C.era], String(r[C.kind])); });
+  rows_(REPORT_SHEET, 4).forEach(function (r) { put(r[2], r[3], r[1], '보고서'); });
+  const sent = Object.keys(by).map(function (k) { return by[k]; }).sort(function (a, b) {
+    return a.cls === b.cls ? (Number(norm_(a.num)) || 0) - (Number(norm_(b.num)) || 0) : (a.cls < b.cls ? -1 : 1);
+  });
+  return { eras: ERAS, saves: saves, sent: sent };
+}
+
+const DASHBOARD_HTML = `<!DOCTYPE html><html><head><meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+body{margin:0;background:#17241f;color:#f4ead2;font-family:'Malgun Gothic','Apple SD Gothic Neo',sans-serif}
+header{display:flex;align-items:center;gap:18px;padding:16px 28px;background:#231b13;border-bottom:2px solid #d6ad5f;flex-wrap:wrap}
+h1{margin:0;font-size:28px;color:#f0d48d}select,button{font-size:18px;padding:6px 12px;border-radius:8px;border:1px solid #d6ad5f;background:#3a2c1a;color:#f4ead2}
+.wrap{padding:18px 28px}.cards{display:grid;grid-template-columns:repeat(6,1fr);gap:16px}
+.card{background:#263b32;border:1px solid #9d895d;border-radius:14px;padding:14px 18px}.card b{display:block;font-size:38px;color:#f0d48d}.card span{color:#cfc2a3;font-size:17px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}.box{background:#263b32;border:1px solid #9d895d;border-radius:14px;padding:14px 18px}
+.wide{grid-column:1 / span 2}.box h2{margin:0 0 8px;font-size:20px;color:#f0d48d}.q{color:#cfc2a3;font-size:15px;margin-bottom:6px}canvas{max-height:300px}
+.ans{max-height:160px;overflow:auto;font-size:15px;color:#e9dfc6;margin-top:8px;display:none}.ans div{border-bottom:1px solid #3e5246;padding:4px 0}
+table{border-collapse:collapse;width:100%;font-size:17px}td,th{border-bottom:1px solid #3e5246;padding:6px 8px;text-align:center}th{color:#f0d48d}
+td.l,th.l{text-align:left}.up{color:#8fe07a;font-weight:700}.down{color:#ff7a62;font-weight:700}.nopre{color:#ffb46b;font-weight:700}
+h3{margin:22px 0 0;font-size:24px;color:#f0d48d;border-bottom:1px solid #9d895d;padding-bottom:6px}
+#time{color:#9d917a;font-size:15px;margin-left:auto}.hide{display:none}.note{color:#9d917a;font-size:14px;margin-top:6px}
+</style></head><body>
+<header><h1>선사시대 학습 결과</h1><label>시대 <select id="era"></select></label><label>반 <select id="cls"><option value="">전체</option></select></label>
+<button onclick="load()">새로 고침</button><span id="time"></span></header>
+<div class="wrap">
+<h3>학생 진행</h3>
+<div class="cards" style="margin-top:14px;grid-template-columns:repeat(4,1fr)"><div class="card"><span>저장이 올라온 쪽지</span><b id="p1">-</b></div><div class="card"><span>아직 시작 안 한 쪽지</span><b id="p2">-</b></div>
+<div class="card"><span>오늘 저장한 쪽지</span><b id="p3">-</b></div><div class="card"><span>기본 학습 평균</span><b id="p4">-</b></div></div>
+<div class="grid"><div class="box wide"><h2>지금 하는 시대</h2><div style="position:relative;height:240px"><canvas id="gNow"></canvas></div></div>
+<div class="box wide"><h2>쪽지별 진행 <button id="tg1" onclick="tg('saveBox','tg1')">보기</button></h2><div id="saveBox" class="hide"><table id="saves"></table></div>
+<div class="note">이어 하기 번호로 올라온 게임 저장입니다. 이름과 반·번호가 없어서 쪽지 차례로 보입니다. 누구의 쪽지인지는 선생님이 종이에 적어 둔 것으로 확인하세요.</div></div>
+<div class="box wide"><h2>반·번호별 제출 <button id="tg2" onclick="tg('sentBox','tg2')">보기</button></h2><div id="sentBox" class="hide"><table id="sent"></table></div>
+<div class="note">사전·사후 확인과 시대 끝 보고서를 낸 시대입니다. 사후나 보고서가 있으면 그 시대를 끝까지 한 것입니다. 학생이 함께 보는 화면에서는 열지 마세요.</div></div></div>
+<h3>사전·사후 확인</h3>
+<div class="cards" style="margin-top:14px"><div class="card"><span>사전 낸 학생</span><b id="k1">0</b></div><div class="card"><span>사후 낸 학생</span><b id="k2">0</b></div>
+<div class="card"><span>사전 평균 점수</span><b id="k3">-</b></div><div class="card"><span>사후 평균 점수</span><b id="k4">-</b></div><div class="card"><span>둘 다 낸 학생 평균 오른 폭</span><b id="k5">-</b></div>
+<div class="card"><span>사전 없이 사후만 낸 학생</span><b id="k6">0</b></div></div>
+<div class="grid">
+<div class="box"><h2>사전 → 사후 평균 정답률</h2><canvas id="gAll"></canvas><div class="note">객관식 6문항 기준. 서술은 2점 만점으로 따로 봅니다.</div></div>
+<div class="box"><h2>문항별 정답률 (사전·사후)</h2><canvas id="gItem"></canvas><div class="note">사전과 사후는 같은 내용을 묻는 서로 다른 짝 문항입니다.</div></div>
+<div class="box wide"><h2>오답 보기 분포 <select id="pick"></select></h2>
+<div class="grid" style="margin-top:0"><div><div class="q" id="pq0"></div><canvas id="gPre"></canvas></div><div><div class="q" id="pq1"></div><canvas id="gPost"></canvas></div></div>
+<div class="note">초록 막대가 정답입니다. 오답 보기는 다른 시대의 것으로 골라 두어서, 어느 시대와 헷갈렸는지 보입니다.</div></div>
+<div class="box wide"><h2>서술: 주는 낱말을 넣어 문장 쓰기</h2>
+<div class="grid" style="margin-top:0"><div><div class="q" id="wq0"></div><canvas id="gW0"></canvas></div><div><div class="q" id="wq1"></div><canvas id="gW1"></canvas></div></div>
+<div class="note">초록 ○: 그 낱말로 무엇을 했는지·왜 그랬는지까지 바르게 쓴 학생 비율. 주황 △: 낱말은 썼지만 설명이 없는 학생 비율. 낱말만 늘어놓은 답은 0점입니다.</div></div>
+<div class="box wide"><h2>게임 기록과 사후 점수</h2><table id="rel"></table><div class="note">학생 수가 적으면 차이가 우연일 수 있어요.</div></div>
+<div class="box wide"><h2>학생별 점수 <button id="tg" onclick="togPairs()">보기</button></h2><div id="pairsBox" class="hide"><table id="pairs"></table></div>
+<div class="note">학생이 함께 보는 화면에서는 열지 마세요. 점수는 객관식 맞은 수 + 서술 점수(8점 만점)입니다. '사전 없음'은 기본 학습에서 사전 확인을 풀지 않은 학생으로, 사후 점수만 봅니다.</div></div>
+</div>
+<h3>시대 끝 보고서</h3>
+<div class="cards" style="margin-top:14px;grid-template-columns:repeat(3,1fr)"><div class="card"><span>모인 보고서</span><b id="r1">0</b></div><div class="card"><span>평균 가족 수</span><b id="r2">-</b></div>
+<div class="card"><span>평균 게임 기간</span><b id="r3">-</b></div></div>
+<div class="grid">
+<div class="box"><h2>1번 답에 나온 낱말</h2><div class="q" id="q0"></div><canvas id="w0"></canvas><button onclick="tog(0)">답 보기</button><div class="ans" id="a0"></div></div>
+<div class="box"><h2>2번 답에 나온 낱말</h2><div class="q" id="q1"></div><canvas id="w1"></canvas><button onclick="tog(1)">답 보기</button><div class="ans" id="a1"></div></div>
+<div class="box"><h2>3번 답에 나온 낱말</h2><div class="q" id="q2"></div><canvas id="w2"></canvas><button onclick="tog(2)">답 보기</button><div class="ans" id="a2"></div></div>
+</div></div>
+<script>
+var KEY='__KEY__',charts={},D=null;Chart.defaults.color='#e9dfc6';Chart.defaults.font.size=15;
+var COLORS=['#8fe08a','#ffb46b','#7fb8e0','#e07f9b','#b7a3e6','#d6ad5f','#9d917a'];
+function chart(id,type,labels,sets,max){var c=charts[id];if(c){c.data.labels=labels;c.data.datasets=sets;c.options.scales.y.max=max;c.options.plugins.legend.display=sets.length>1;c.update();return;}
+charts[id]=new Chart(document.getElementById(id),{type:type,data:{labels:labels,datasets:sets},options:{maintainAspectRatio:id!=='gNow',plugins:{legend:{display:sets.length>1}},
+scales:{y:{beginAtZero:true,max:max,ticks:{precision:0},grid:{color:'#3e5246'}},x:{grid:{display:false},ticks:{autoSkip:false}}}}});}
+function bar(id,labels,values,max,colors){chart(id,'bar',labels,[{data:values,backgroundColor:colors||COLORS}],max);}
+function short(s){s=String(s);return s.length>14?s.slice(0,13)+'…':s;}
+function tog(i){var a=document.getElementById('a'+i);a.style.display=a.style.display==='block'?'none':'block';}
+function tg(box,btn){var b=document.getElementById(box),h=b.className==='hide';b.className=h?'':'hide';document.getElementById(btn).textContent=h?'숨기기':'보기';}
+function ago(t){if(!t)return '-';var m=Math.floor((Date.now()-t)/60000);return m<1?'방금':m<60?m+'분 전':m<1440?Math.floor(m/60)+'시간 전':Math.floor(m/1440)+'일 전';}
+function showProgress(p){var S=p.saves,on=S.filter(function(s){return s.rev>0;}),day=new Date();day.setHours(0,0,0,0);
+document.getElementById('p1').textContent=S.length?on.length+'/'+S.length:'-';document.getElementById('p2').textContent=S.length?S.length-on.length:'-';
+document.getElementById('p3').textContent=S.length?on.filter(function(s){return s.when>=day.getTime();}).length:'-';
+document.getElementById('p4').textContent=on.length?(on.reduce(function(a,s){return a+s.lessons;},0)/on.length).toFixed(1)+'개':'-';
+bar('gNow',p.eras.concat(['게임 저장 없음']),p.eras.map(function(e){return on.filter(function(s){return s.era===e;}).length;}).concat([on.filter(function(s){return !s.era;}).length]));
+document.getElementById('saves').innerHTML='<tr><th>쪽지</th><th class="l">지금 하는 게임</th><th class="l">마친 시대</th><th class="l">마친 기본 학습</th><th>마지막 저장</th></tr>'+(S.length?S.map(function(s){
+if(!s.rev)return '<tr><td>'+s.no+'</td><td class="l" colspan="3">아직 저장 없음</td><td>-</td></tr>';
+return '<tr><td>'+s.no+'</td><td class="l">'+(s.era?esc(s.era)+' '+s.year+'년째 '+esc(s.season)+' · '+s.families+'가족':'게임 저장 없음')+'</td><td class="l">'+(s.cleared.length?esc(s.cleared.join(', ')):'-')+'</td><td class="l">'+s.lessons+'개'+(s.done.length?' ('+esc(s.done.join(', '))+')':'')+'</td><td>'+ago(s.when)+'</td></tr>';}).join(''):'<tr><td colspan="5">아직 만든 이어 하기 번호가 없어요. 시트 메뉴 [선사시대 게임 → 2]에서 만들어 주세요.</td></tr>');
+document.getElementById('sent').innerHTML='<tr><th>반</th><th>번호</th>'+p.eras.map(function(e){return '<th>'+e+'</th>';}).join('')+'</tr>'+(p.sent.length?p.sent.map(function(x){
+return '<tr><td>'+esc(x.cls)+'</td><td>'+esc(x.num)+'</td>'+p.eras.map(function(e){var a=['사전','사후','보고서'].filter(function(k){return x.marks[e+k];});return '<td class="'+(x.marks[e+'사후']||x.marks[e+'보고서']?'up':'')+'">'+(a.join(' · ')||'-')+'</td>';}).join('')+'</tr>';}).join(''):'<tr><td colspan="7">아직 낸 학생이 없어요.</td></tr>');}
+function togPairs(){var b=document.getElementById('pairsBox'),t=document.getElementById('tg');var h=b.className==='hide';b.className=h?'':'hide';t.textContent=h?'숨기기':'보기';}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+function opts(sel,list,cur,all){sel.innerHTML=(all?'<option value="">전체</option>':'')+list.map(function(c){return '<option'+(c===cur?' selected':'')+'>'+esc(c)+'</option>';}).join('');}
+function showPick(){if(!D)return;var i=Number(document.getElementById('pick').value)||0;['사전','사후'].forEach(function(k,j){var c=(D.check[k]||{choices:[]}).choices[i]||{labels:[],counts:[],q:''};
+document.getElementById('pq'+j).textContent=k+': '+c.q;bar(j?'gPost':'gPre',c.labels.map(short),c.counts,undefined,c.labels.map(function(l,n){return n===0?'#8fe08a':'#ffb46b';}));});}
+function gain(list){if(!list.length)return '-';var g=list.reduce(function(s,p){return s+p['사후']-p['사전'];},0)/list.length;return (g>=0?'+':'')+g.toFixed(1)+'점';}
+function show(d){D=d;opts(document.getElementById('era'),d.eras.length?d.eras:[d.era],d.era,false);var cs=document.getElementById('cls');opts(cs,d.classes,cs.value,true);
+var pre=d.check['사전']||{count:0,rate:[],choices:[]},post=d.check['사후']||{count:0,rate:[],choices:[]};
+document.getElementById('k1').textContent=pre.count;document.getElementById('k2').textContent=post.count;
+document.getElementById('k3').textContent=pre.count?pre.avg.toFixed(1)+'/8':'-';document.getElementById('k4').textContent=post.count?post.avg.toFixed(1)+'/8':'-';
+document.getElementById('k5').textContent=gain(d.pairs.filter(function(p){return p['사전']!==undefined&&p['사후']!==undefined;}));
+document.getElementById('k6').textContent=d.pairs.filter(function(p){return p['사전']===undefined&&p['사후']!==undefined;}).length;
+bar('gAll',['사전','사후'],[pre.count?Math.round(pre.avgMc*100/6):0,post.count?Math.round(post.avgMc*100/6):0],100,['#7fb8e0','#8fe08a']);
+var labels=(pre.choices.length?pre.choices:post.choices).map(function(c,i){var t=((post.choices||[])[i]||c).topic||c.topic;return (i+1)+'. '+(t||'');});
+chart('gItem','bar',labels,[{label:'사전',data:pre.rate||[],backgroundColor:'#7fb8e0'},{label:'사후',data:post.rate||[],backgroundColor:'#8fe08a'}],100);
+['사전','사후'].forEach(function(k,j){var c=d.check[k]||{words:[],count:0,listOnly:0,unknown:0};var ws=c.words||[];
+document.getElementById('wq'+j).textContent=k+(c.count?' · 낱말만 늘어놓음 '+c.listOnly+'명 · 모르겠어요 '+c.unknown+'명':' · 아직 없음');
+chart('gW'+j,'bar',ws.map(function(w){return w.word;}),[{label:'○ 바르게 씀',data:ws.map(function(w){return w.ok;}),backgroundColor:'#8fe08a'},{label:'△ 설명 없음',data:ws.map(function(w){return w.part;}),backgroundColor:'#ffb46b'}],100);});
+var pk=document.getElementById('pick'),pv=pk.value;pk.innerHTML=labels.map(function(l,i){return '<option value="'+i+'"'+(String(i)===pv?' selected':'')+'>'+esc(l)+'</option>';}).join('');showPick();
+document.getElementById('rel').innerHTML='<tr><th class="l">무엇을 비교하나</th><th>무리</th><th>학생 수</th><th>값</th><th>무리</th><th>학생 수</th><th>값</th></tr>'+(d.relations.length?d.relations.map(function(r){
+var u=r.total?'점':'%';function v(x){return x===null?'-':(r.total?x.toFixed(1):x)+u;}return '<tr><td class="l">'+esc(r.text)+'</td><td>'+esc(r.a)+'</td><td>'+r.an+'</td><td>'+v(r.av)+'</td><td>'+esc(r.b)+'</td><td>'+r.bn+'</td><td>'+v(r.bv)+'</td></tr>';}).join(''):'<tr><td colspan="7">이 시대는 아직 비교할 게임 기록이 없어요.</td></tr>');
+document.getElementById('pairs').innerHTML='<tr><th>반</th><th>번호</th><th>사전</th><th>사후</th><th>오른 폭</th></tr>'+d.pairs.map(function(p){var a=p['사전'],b=p['사후'],g=(a!==undefined&&b!==undefined)?b-a:null;
+return '<tr><td>'+esc(p.cls)+'</td><td>'+esc(p.num)+'</td><td>'+(a===undefined?(b===undefined?'-':'<span class="nopre">사전 없음</span>'):a)+'</td><td>'+(b===undefined?'-':b)+'</td><td class="'+(g===null?'':(g>0?'up':(g<0?'down':'')))+'">'+(g===null?'-':(g>0?'+':'')+g)+'</td></tr>';}).join('');
+var r=d.report||{count:0,questions:[],keywords:[[],[],[]],answers:[[],[],[]]};document.getElementById('r1').textContent=r.count;
+document.getElementById('r2').textContent=r.count?r.avgFamilies.toFixed(1)+'가족':'-';document.getElementById('r3').textContent=r.count?Math.round(r.avgTurns)+'턴':'-';
+for(var q=0;q<3;q++){document.getElementById('q'+q).textContent=r.questions[q]||'';var k=r.keywords[q]||[];bar('w'+q,k.map(function(x){return x[0];}),k.map(function(x){return x[1];}));
+document.getElementById('a'+q).innerHTML=(r.answers[q]||[]).map(function(s){return '<div>'+esc(s)+'</div>';}).join('');}
+document.getElementById('time').textContent='마지막 새로 고침 '+new Date().toLocaleTimeString('ko-KR')+' · 20초마다 저절로';}
+function load(){google.script.run.withSuccessHandler(show).withFailureHandler(function(e){document.getElementById('time').textContent='불러오지 못했어요: '+e.message;}).getData(KEY,document.getElementById('era').value,document.getElementById('cls').value);
+google.script.run.withSuccessHandler(showProgress).withFailureHandler(function(){}).getProgress(KEY,document.getElementById('cls').value);}
+document.getElementById('era').onchange=load;document.getElementById('cls').onchange=load;document.getElementById('pick').onchange=showPick;load();setInterval(load,20000);
+</script></body></html>`;
